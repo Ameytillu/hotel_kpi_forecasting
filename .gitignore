@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# Streamlit secrets (API keys - NEVER commit this!)
+.streamlit/secrets.toml
+
+# Environment variables
+.env
+.env.local
+*.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Large data files (exceed GitHub limits)
+daily_clean_cyclical.csv
+
+# Model files are large (50-100MB) - exclude from repo
+notebooks/models/*.joblib
+
+# Keep only feature lists and metadata
+!notebooks/models/features_*.joblib
+!notebooks/models/meta.joblib
+
+# Logs
+*.log
