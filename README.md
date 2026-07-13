@@ -148,9 +148,7 @@ hotel_kpi_forecasting/
 │   └── metadata.json                   # Feature lists, categorical indexes, params, metrics
 ├── notebooks/
 │   ├── training 1.ipynb                # EDA, feature engineering, training, validation
-│   ├── training 2.ipynb                # CatBoost occupancy + ADR training
-│   └── models/
-│       └── README.md
+│   └── training 2.ipynb                # CatBoost occupancy + ADR training
 ├── requirements.txt
 ├── .streamlit/
 │   └── secrets.toml.example
