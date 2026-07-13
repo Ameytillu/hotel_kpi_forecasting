@@ -1,0 +1,74 @@
+{
+  "occ_features": [
+    "occ_lag1",
+    "occ_lag7",
+    "occ_lag14",
+    "occ_lag365",
+    "occ_ma7",
+    "occ_ma28",
+    "month_sin",
+    "month_cos",
+    "dow_sin",
+    "dow_cos",
+    "is_weekend",
+    "is_holiday",
+    "event_flag",
+    "property_id_code",
+    "property_type_code"
+  ],
+  "occ_cat_idx": [
+    13,
+    14
+  ],
+  "adr_features": [
+    "occ_pred",
+    "adr_lag1",
+    "adr_lag7",
+    "adr_lag14",
+    "adr_lag365",
+    "adr_ma7",
+    "adr_ma28",
+    "month_sin",
+    "month_cos",
+    "dow_sin",
+    "dow_cos",
+    "is_weekend",
+    "is_holiday",
+    "event_flag",
+    "property_id_code",
+    "property_type_code"
+  ],
+  "adr_cat_idx": [
+    14,
+    15
+  ],
+  "property_id_categories": [
+    "P01",
+    "P02",
+    "P03",
+    "P04",
+    "P05",
+    "P06"
+  ],
+  "property_type_categories": [
+    "business",
+    "extended",
+    "resort"
+  ],
+  "occ_best_params": {
+    "learning_rate": 0.05,
+    "l2_leaf_reg": 1,
+    "iterations": 800,
+    "depth": 8,
+    "bagging_temperature": 1
+  },
+  "adr_best_params": {
+    "learning_rate": 0.02,
+    "l2_leaf_reg": 7,
+    "iterations": 800,
+    "depth": 6,
+    "bagging_temperature": 1
+  },
+  "occ_test_mape": 2.51,
+  "adr_test_mape": 1.92
+}
