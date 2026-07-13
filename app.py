@@ -1,495 +1,334 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import joblib
-from pathlib import Path
-import requests
-import plotly.express as px
-from datetime import datetime, timedelta
 import json
+from datetime import timedelta
+from pathlib import Path
 
-# =========================================================
-# 1) Page config
-# =========================================================
-st.set_page_config(page_title="Hotel KPI Forecasting Dashboard", layout="wide")
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from catboost import CatBoostRegressor
 
-# Always resolve paths relative to THIS file location
+
+st.set_page_config(page_title="Hotel KPI Forecasting", layout="wide")
+
 ROOT = Path(__file__).resolve().parent
+DATA_PATH = ROOT / "hospitality_portfolio_daily.csv"
+MODELS_DIR = ROOT / "models"
+OCC_MODEL_PATH = MODELS_DIR / "occupancy_model.cbm"
+ADR_MODEL_PATH = MODELS_DIR / "adr_model.cbm"
+METADATA_PATH = MODELS_DIR / "metadata.json"
 
-# Default data file expected in same folder as app.py
-DEFAULT_DATA = ROOT / "portfolio_features_ready.csv"
 
-# Try models in these locations (auto-detect)
-MODEL_DIR_CANDIDATES = [
-    ROOT / "models",
-    ROOT / "notebooks" / "models",
-]
+@st.cache_data
+def load_data():
+    df = pd.read_csv(DATA_PATH, parse_dates=["date"])
+    df = df.sort_values(["property_id", "date"]).reset_index(drop=True)
 
-def find_models_dir():
-    for d in MODEL_DIR_CANDIDATES:
-        if (d / "rf_occupancy.joblib").exists() and (d / "features_rf_occupancy.joblib").exists():
-            return d
-    return None
+    # Match the phase-two notebook: repair revenue/ADR gaps before modeling.
+    df["adr"] = df.groupby("property_id")["adr"].transform(lambda s: s.ffill().bfill())
+    df["other_revenue"] = df.groupby("property_id")["other_revenue"].transform(lambda s: s.ffill().bfill())
+    df["room_revenue"] = df["rooms_sold"] * df["adr"]
+    df["total_revenue"] = df["room_revenue"] + df["other_revenue"]
+    return df
 
-MODELS_DIR = find_models_dir()
 
-# =========================================================
-# 2) Market config (hide lat/lon from user)
-# =========================================================
-MARKETS = {
-    "Dallas, TX": {"lat": 32.7767, "lon": -96.7970, "tz": "America/Chicago"},
-    "New York, NY": {"lat": 40.7128, "lon": -74.0060, "tz": "America/New_York"},
-    "Miami, FL": {"lat": 25.7617, "lon": -80.1918, "tz": "America/New_York"},
-    "Los Angeles, CA": {"lat": 34.0522, "lon": -118.2437, "tz": "America/Los_Angeles"},
-}
+@st.cache_resource
+def load_models():
+    occ_model = CatBoostRegressor()
+    occ_model.load_model(str(OCC_MODEL_PATH))
 
-# =========================================================
-# 3) Weather (Open-Meteo, no key)
-# =========================================================
-@st.cache_data(ttl=60 * 60)
-def fetch_weather_forecast_openmeteo(lat, lon, days=14, tz="America/Chicago"):
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,windspeed_10m_max",
-        "forecast_days": int(days),
-        "timezone": tz
+    adr_model = CatBoostRegressor()
+    adr_model.load_model(str(ADR_MODEL_PATH))
+
+    metadata = json.loads(METADATA_PATH.read_text())
+    return occ_model, adr_model, metadata
+
+
+def validate_assets():
+    missing = [
+        str(path.relative_to(ROOT))
+        for path in [DATA_PATH, OCC_MODEL_PATH, ADR_MODEL_PATH, METADATA_PATH]
+        if not path.exists()
+    ]
+    if missing:
+        st.error("Missing required deployment files: " + ", ".join(missing))
+        st.stop()
+
+
+def add_calendar(row_date):
+    month = row_date.month
+    dow = row_date.dayofweek
+    return {
+        "month_sin": np.sin(2 * np.pi * month / 12),
+        "month_cos": np.cos(2 * np.pi * month / 12),
+        "dow_sin": np.sin(2 * np.pi * dow / 7),
+        "dow_cos": np.cos(2 * np.pi * dow / 7),
+        "is_weekend": int(dow >= 5),
+        "is_holiday": int((month, row_date.day) in {(1, 1), (7, 4), (12, 25), (12, 31)}),
     }
-    r = requests.get(url, params=params, timeout=30)
-    r.raise_for_status()
-    data = r.json()
 
-    out = pd.DataFrame({
-        "date": pd.to_datetime(data["daily"]["time"]),
-        "temp_max": data["daily"]["temperature_2m_max"],
-        "temp_min": data["daily"]["temperature_2m_min"],
-        "precip_mm": data["daily"]["precipitation_sum"],
-        "wind_kph": data["daily"]["windspeed_10m_max"],
-    })
-    out["temp_avg"] = (out["temp_max"] + out["temp_min"]) / 2.0
-    return out[["date", "temp_avg", "precip_mm", "wind_kph"]]
 
-# =========================================================
-# 3b) Events API (Ticketmaster - Free tier, demo fallback)
-# =========================================================
-TICKETMASTER_API_KEY = st.secrets.get("TICKETMASTER_API_KEY", None)
+def lag_value(values, lag):
+    if len(values) >= lag:
+        return float(values[-lag])
+    return float(values[-1])
 
-CITY_MAPPINGS = {
-    "Dallas, TX": "Dallas",
-    "New York, NY": "Manhattan",
-    "Miami, FL": "Miami",
-    "Los Angeles, CA": "Los Angeles",
-}
 
-def get_demo_events(city, market_name, days=14):
-    """Generate demo events for testing without API key"""
-    today = datetime.now().date()
-    events = []
-    event_types = [f"{city} Concert", f"{city} Convention", f"{city} Sports Event", f"{city} Festival"]
-    
-    for i in range(days):
-        if i % 3 == 0:  # Events every 3 days for demo
-            event_date = today + timedelta(days=i)
-            events.append({
-                "date": event_date.strftime("%Y-%m-%d"),
-                "name": f"{event_types[i % len(event_types)]} #{i//3 + 1}",
-                "source": "Demo",
-                "impact": "high" if i % 5 == 0 else "medium",
-            })
-    return events
+def rolling_mean(values, window):
+    if len(values) >= window:
+        return float(np.mean(values[-window:]))
+    return float(np.mean(values))
 
-@st.cache_data(ttl=60 * 60)
-def fetch_events_ticketmaster(city_name, days=14):
-    """Fetch events from Ticketmaster Discovery API (free tier)"""
-    if not TICKETMASTER_API_KEY:
-        return get_demo_events(city_name, city_name, days)
-    
-    try:
-        url = "https://app.ticketmaster.com/discovery/v2/events.json"
-        today = datetime.now().date()
-        start_date = today.strftime("%Y-%m-%dT00:00:00Z")
-        end_date = (today + timedelta(days=days)).strftime("%Y-%m-%dT23:59:59Z")
-        
-        params = {
-            "apikey": TICKETMASTER_API_KEY,
-            "city": city_name,
-            "startDateTime": start_date,
-            "endDateTime": end_date,
-            "size": 20,
-            "sort": "date,asc"
-        }
-        
-        response = requests.get(url, params=params, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-        
-        events = []
-        if "_embedded" in data and "events" in data["_embedded"]:
-            for event in data["_embedded"]["events"]:
-                events.append({
-                    "date": event["dates"]["start"]["localDate"],
-                    "name": event.get("name", "Unknown"),
-                    "source": "Ticketmaster",
-                    "impact": "high" if event["classifications"][0].get("primary", False) else "medium",
-                })
-        return events
-    except Exception as e:
-        st.warning(f"Could not fetch real events for {city_name}. Using demo events. Error: {str(e)}")
-        return get_demo_events(city_name, city_name, days)
 
-# =========================================================
-# 4) Feature helpers
-# =========================================================
-def add_calendar_features(df):
-    df = df.copy()
-    df["day_of_week"] = df["date"].dt.dayofweek
-    df["month"] = df["date"].dt.month
-    df["year"] = df["date"].dt.year
-    df["day_of_year"] = df["date"].dt.dayofyear
-    df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
-    return df
+def category_code(value, categories):
+    if value in categories:
+        return categories.index(value)
+    return 0
 
-def ensure_numeric(df):
-    out = df.copy()
-    for c in out.columns:
-        if c != "date":
-            out[c] = pd.to_numeric(out[c], errors="coerce")
-    return out.ffill().bfill().fillna(0)
 
-def safe_load_portfolio_df(uploaded_file=None):
-    if uploaded_file is not None:
-        df = pd.read_csv(uploaded_file)
-    else:
-        df = pd.read_csv(DEFAULT_DATA)
+def build_occ_row(hist, row_date, property_id, property_type, event_flag, metadata):
+    occ_values = hist["occupancy"].astype(float).tolist()
+    row = {
+        "occ_lag1": lag_value(occ_values, 1),
+        "occ_lag7": lag_value(occ_values, 7),
+        "occ_lag14": lag_value(occ_values, 14),
+        "occ_lag365": lag_value(occ_values, 365),
+        "occ_ma7": rolling_mean(occ_values, 7),
+        "occ_ma28": rolling_mean(occ_values, 28),
+        "event_flag": int(event_flag),
+        "property_id_code": category_code(property_id, metadata["property_id_categories"]),
+        "property_type_code": category_code(property_type, metadata["property_type_categories"]),
+    }
+    row.update(add_calendar(row_date))
+    return row
 
-    if "date" not in df.columns:
-        st.error("Your file must contain a `date` column.")
-        st.stop()
 
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").reset_index(drop=True)
-    return df
+def build_adr_row(hist, row_date, property_id, property_type, occ_pred, event_flag, metadata):
+    adr_values = hist["adr"].astype(float).tolist()
+    row = {
+        "occ_pred": float(occ_pred),
+        "adr_lag1": lag_value(adr_values, 1),
+        "adr_lag7": lag_value(adr_values, 7),
+        "adr_lag14": lag_value(adr_values, 14),
+        "adr_lag365": lag_value(adr_values, 365),
+        "adr_ma7": rolling_mean(adr_values, 7),
+        "adr_ma28": rolling_mean(adr_values, 28),
+        "event_flag": int(event_flag),
+        "property_id_code": category_code(property_id, metadata["property_id_categories"]),
+        "property_type_code": category_code(property_type, metadata["property_type_categories"]),
+    }
+    row.update(add_calendar(row_date))
+    return row
 
-def load_model_bundle(model_name: str):
-    """
-    model_name: rf_occupancy / rf_adr / rf_revenue
-    expects:
-      - MODELS_DIR/model_name.joblib
-      - MODELS_DIR/features_model_name.joblib
-    """
-    model_path = MODELS_DIR / f"{model_name}.joblib"
-    feats_path = MODELS_DIR / f"features_{model_name}.joblib"
-    if not model_path.exists() or not feats_path.exists():
-        return None, None
-    return joblib.load(model_path), joblib.load(feats_path)
 
-# =========================================================
-# 5) Recursive forecast for lag/rolling features
-# =========================================================
-def recursive_forecast(history_df, future_weather_df, target_name, model, feature_cols, horizon_days, event_future=None):
-    hist = history_df.copy().sort_values("date").reset_index(drop=True)
-    fut = future_weather_df.copy().sort_values("date").reset_index(drop=True)
-    fut = fut.iloc[:horizon_days].copy()
+def event_flags_for_horizon(horizon, scenario):
+    flags = [0] * horizon
+    if scenario == "One peak event week":
+        start = max(0, horizon // 2 - 1)
+        for idx in range(start, min(horizon, start + 4)):
+            flags[idx] = 1
+    elif scenario == "Recurring event days":
+        for idx in range(0, horizon, 5):
+            flags[idx] = 1
+    elif scenario == "Full compression period":
+        flags = [1] * horizon
+    return flags
 
-    # Event future vector
-    if event_future is None:
-        fut["event_flag"] = 0
-    else:
-        fut["event_flag"] = np.array(event_future[:len(fut)], dtype=int)
 
-    fut = add_calendar_features(fut)
+def forecast_property(history, occ_model, adr_model, metadata, horizon, event_flags):
+    hist = history.sort_values("date").copy()
+    first = hist.iloc[0]
+    property_id = first["property_id"]
+    property_type = first["property_type"]
+    property_name = first["property_name"]
+    market = first["market"]
+    rooms_available = float(hist["rooms_available"].replace(0, np.nan).ffill().iloc[-1])
+    other_rev_per_room = float((hist["other_revenue"] / hist["rooms_sold"].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).dropna().tail(90).mean())
+    if not np.isfinite(other_rev_per_room):
+        other_rev_per_room = 0.0
 
-    preds = []
+    rows = []
+    last_date = hist["date"].max()
+    for step in range(horizon):
+        row_date = last_date + timedelta(days=step + 1)
+        event_flag = event_flags[step]
 
-    for i in range(len(fut)):
-        row_date = fut.loc[i, "date"]
+        occ_row = build_occ_row(hist, row_date, property_id, property_type, event_flag, metadata)
+        occ_x = pd.DataFrame([{col: occ_row[col] for col in metadata["occ_features"]}])
+        occ_pred = float(occ_model.predict(occ_x)[0])
+        occ_pred = float(np.clip(occ_pred, 0.0, 0.995))
 
-        # Known future inputs
-        row = {
+        adr_row = build_adr_row(hist, row_date, property_id, property_type, occ_pred, event_flag, metadata)
+        adr_x = pd.DataFrame([{col: adr_row[col] for col in metadata["adr_features"]}])
+        adr_pred = float(adr_model.predict(adr_x)[0])
+        adr_pred = max(adr_pred, 0.0)
+
+        rooms_sold = rooms_available * occ_pred
+        room_revenue = rooms_sold * adr_pred
+        total_revenue = room_revenue + rooms_sold * other_rev_per_room
+
+        rows.append({
             "date": row_date,
-            "temp_avg": fut.loc[i, "temp_avg"],
-            "precip_mm": fut.loc[i, "precip_mm"],
-            "wind_kph": fut.loc[i, "wind_kph"],
-            "event_flag": fut.loc[i, "event_flag"],
-            "is_weekend": fut.loc[i, "is_weekend"],
-            "day_of_week": fut.loc[i, "day_of_week"],
-            "month": fut.loc[i, "month"],
-            "year": fut.loc[i, "year"],
-            "day_of_year": fut.loc[i, "day_of_year"],
-        }
+            "property_id": property_id,
+            "property_name": property_name,
+            "market": market,
+            "property_type": property_type,
+            "rooms_available": rooms_available,
+            "occupancy_forecast": occ_pred,
+            "adr_forecast": adr_pred,
+            "rooms_sold_forecast": rooms_sold,
+            "room_revenue_forecast": room_revenue,
+            "total_revenue_estimate": total_revenue,
+            "event_flag": event_flag,
+        })
 
-        # Carry forward last known operational columns if they exist
-        for col in ["cancel_rate","lead_time_days","share_direct","share_corporate","share_ota","share_group"]:
-            if col in hist.columns:
-                row[col] = float(hist[col].iloc[-1])
+        hist = pd.concat([
+            hist,
+            pd.DataFrame([{
+                "date": row_date,
+                "property_id": property_id,
+                "property_name": property_name,
+                "market": market,
+                "property_type": property_type,
+                "rooms_available": rooms_available,
+                "rooms_sold": rooms_sold,
+                "occupancy": occ_pred,
+                "adr": adr_pred,
+                "room_revenue": room_revenue,
+                "other_revenue": rooms_sold * other_rev_per_room,
+                "total_revenue": total_revenue,
+                "is_weekend": add_calendar(row_date)["is_weekend"],
+                "is_holiday": add_calendar(row_date)["is_holiday"],
+                "event_flag": event_flag,
+            }])
+        ], ignore_index=True)
 
-        # Target-specific lag/rolling naming
-        if target_name == "total_revenue":
-            base = "total_revenue"; lag7, lag14, ma7 = "rev_lag7","rev_lag14","rev_ma7"
-        elif target_name == "occupancy":
-            base = "occupancy"; lag7, lag14, ma7 = "occ_lag7","occ_lag14","occ_ma7"
-        elif target_name == "adr":
-            base = "adr"; lag7, lag14, ma7 = "adr_lag7","adr_lag14","adr_ma7"
-        else:
-            raise ValueError("Unknown target")
+    return pd.DataFrame(rows)
 
-        # Compute lag/rolling values from history (includes prior predictions)
-        if base in hist.columns:
-            if lag7 in feature_cols:
-                row[lag7] = float(hist[base].iloc[-7]) if len(hist) >= 7 else float(hist[base].iloc[-1])
-            if lag14 in feature_cols:
-                row[lag14] = float(hist[base].iloc[-14]) if len(hist) >= 14 else float(hist[base].iloc[-1])
-            if ma7 in feature_cols:
-                row[ma7] = float(hist[base].iloc[-7:].mean()) if len(hist) >= 7 else float(hist[base].mean())
 
-        # Build X row exactly matching feature_cols
-        X_row = pd.DataFrame([{c: row.get(c, 0) for c in feature_cols}])
-        X_row = ensure_numeric(X_row)
+def aggregate_portfolio(forecast):
+    grouped = forecast.groupby("date", as_index=False).agg(
+        rooms_available=("rooms_available", "sum"),
+        rooms_sold_forecast=("rooms_sold_forecast", "sum"),
+        room_revenue_forecast=("room_revenue_forecast", "sum"),
+        total_revenue_estimate=("total_revenue_estimate", "sum"),
+        event_flag=("event_flag", "max"),
+    )
+    grouped["occupancy_forecast"] = grouped["rooms_sold_forecast"] / grouped["rooms_available"]
+    grouped["adr_forecast"] = grouped["room_revenue_forecast"] / grouped["rooms_sold_forecast"].replace(0, np.nan)
+    return grouped
 
-        yhat = float(model.predict(X_row)[0])
-        preds.append(yhat)
 
-        # Append prediction into history for recursion
-        hist = pd.concat([hist, pd.DataFrame([{"date": row_date, base: yhat}])], ignore_index=True)
+validate_assets()
+df = load_data()
+occ_model, adr_model, metadata = load_models()
 
-    out = fut[["date","temp_avg","precip_mm","wind_kph","event_flag"]].copy()
-    out["forecast"] = preds
-    return out
+st.title("Hotel KPI Forecasting")
+st.caption("CatBoost occupancy and ADR forecasting for a virtual hospitality portfolio.")
 
-# =========================================================
-# 6) Header
-# =========================================================
-st.title("🏨 Hotel KPI Forecasting Dashboard")
-st.caption("Portfolio-level forecasting for Occupancy, ADR, and Revenue using saved ML models + live weather.")
-
-# =========================================================
-# 7) Sidebar (simple controls)
-# =========================================================
 with st.sidebar:
-    st.header("Controls")
-
-    market = st.selectbox("Market", list(MARKETS.keys()), index=0)
-    horizon = st.slider("Forecast horizon (days)", 7, 30, 14)
-
-    st.divider()
-    st.subheader("Data source")
-
-    use_upload = st.toggle("Upload a data file instead", value=False)
-    uploaded = None
-    if use_upload:
-        uploaded = st.file_uploader("Upload portfolio_features_ready.csv", type=["csv"])
-
-    show_weather_table = st.checkbox("Show weather inputs table", value=False)
-
-    # Events API setup section
-    st.divider()
-    with st.expander("🎫 Events API Setup"):
-        st.write("**Get real events (optional upgrade)**")
-        st.write("""
-        1. Go to: https://developer.ticketmaster.com
-        2. Sign up (free) and create an app
-        3. Copy your API key
-        4. Create `.streamlit/secrets.toml` in project folder
-        5. Add: `TICKETMASTER_API_KEY = "your-key-here"`
-        6. Reload the app!
-        
-        For now, demo events are showing. Get a real API key to see actual city events.
-        """)
-
-    # Debug (optional)
-    with st.expander("Debug paths"):
-        st.write("App folder:", str(ROOT))
-        st.write("Default data:", str(DEFAULT_DATA))
-        st.write("Default data exists?", DEFAULT_DATA.exists())
-        st.write("Models dir:", str(MODELS_DIR) if MODELS_DIR else "Not found")
-        st.write("Ticketmaster API key set?", "✓ Yes" if TICKETMASTER_API_KEY else "✗ No (using demo events)")
-
-# =========================================================
-# 8) Validate models exist
-# =========================================================
-if MODELS_DIR is None:
-    st.error(
-        "I couldn't find your saved models.\n\n"
-        "Expected files in either `models/` or `notebooks/models/`:\n"
-        "- rf_occupancy.joblib + features_rf_occupancy.joblib\n"
-        "- rf_adr.joblib + features_rf_adr.joblib\n"
-        "- rf_revenue.joblib + features_rf_revenue.joblib\n"
-    )
-    st.stop()
-
-# =========================================================
-# 9) Load data (friendly error handling)
-# =========================================================
-if use_upload:
-    if uploaded is None:
-        st.warning("Please upload your `portfolio_features_ready.csv` to continue.")
-        st.stop()
-    hist_df = safe_load_portfolio_df(uploaded)
-else:
-    if not DEFAULT_DATA.exists():
-        st.error(
-            "I couldn't find `portfolio_features_ready.csv` in your project folder.\n\n"
-            "Fix:\n"
-            "1) Put `portfolio_features_ready.csv` in the SAME folder as `app.py`\n"
-            "2) OR toggle **Upload a data file instead** and upload it"
-        )
-        st.stop()
-    hist_df = safe_load_portfolio_df()
-
-# =========================================================
-# 10) Load models
-# =========================================================
-occ_model, occ_feats = load_model_bundle("rf_occupancy")
-adr_model, adr_feats = load_model_bundle("rf_adr")
-rev_model, rev_feats = load_model_bundle("rf_revenue")
-
-if any(x is None for x in [occ_model, adr_model, rev_model, occ_feats, adr_feats, rev_feats]):
-    st.error(
-        "Some model files are missing in your models folder.\n\n"
-        "Expected:\n"
-        "- rf_occupancy.joblib + features_rf_occupancy.joblib\n"
-        "- rf_adr.joblib + features_rf_adr.joblib\n"
-        "- rf_revenue.joblib + features_rf_revenue.joblib\n"
-    )
-    st.stop()
-
-# =========================================================
-# 11) Weather forecast (behind the scenes)
-# =========================================================
-m = MARKETS[market]
-with st.spinner("Fetching weather forecast..."):
-    w_fore = fetch_weather_forecast_openmeteo(m["lat"], m["lon"], days=horizon, tz=m["tz"])
-
-if show_weather_table:
-    st.subheader("Weather inputs (daily forecast)")
-    st.dataframe(w_fore, use_container_width=True)
-
-# =========================================================
-# 12) Demand scenario controls (real-world feel)
-# =========================================================
-st.subheader("Scenario controls")
-
-col1, col2, col3 = st.columns([1,1,2])
-
-with col1:
+    st.header("Forecast Controls")
+    horizon = st.slider("Forecast horizon", min_value=7, max_value=90, value=30, step=7)
+    property_options = ["Portfolio"] + [f"{r.property_id} - {r.property_name}" for r in df[["property_id", "property_name"]].drop_duplicates().itertuples()]
+    selected_property = st.selectbox("Forecast view", property_options)
     event_scenario = st.selectbox(
-        "Citywide demand events",
-        ["None", "One peak event week", "Multiple event days", "Use upcoming events"],
-        index=0
+        "Demand event scenario",
+        ["Normal demand", "One peak event week", "Recurring event days", "Full compression period"],
     )
+    st.divider()
+    show_history = st.checkbox("Show historical comparison", value=True)
+    show_raw = st.checkbox("Show forecast table", value=False)
 
-with col2:
-    pricing_posture = st.selectbox(
-        "Pricing posture",
-        ["Neutral", "Aggressive (push ADR)", "Defensive (protect Occ)"],
-        index=0
+event_flags = event_flags_for_horizon(horizon, event_scenario)
+
+with st.spinner("Generating forecasts..."):
+    forecasts = []
+    for _, property_df in df.groupby("property_id"):
+        forecasts.append(forecast_property(property_df, occ_model, adr_model, metadata, horizon, event_flags))
+    forecast_df = pd.concat(forecasts, ignore_index=True)
+
+if selected_property == "Portfolio":
+    view = aggregate_portfolio(forecast_df)
+    title_label = "Portfolio"
+    latest_hist = df.groupby("date", as_index=False).agg(
+        rooms_available=("rooms_available", "sum"),
+        rooms_sold=("rooms_sold", "sum"),
+        room_revenue=("room_revenue", "sum"),
+        total_revenue=("total_revenue", "sum"),
     )
+    latest_hist["occupancy"] = latest_hist["rooms_sold"] / latest_hist["rooms_available"]
+    latest_hist["adr"] = latest_hist["room_revenue"] / latest_hist["rooms_sold"].replace(0, np.nan)
+else:
+    selected_id = selected_property.split(" - ", 1)[0]
+    view = forecast_df[forecast_df["property_id"] == selected_id].copy()
+    title_label = selected_property
+    latest_hist = df[df["property_id"] == selected_id].copy()
 
-with col3:
-    st.caption("Real citywide events can drive occupancy & ADR. Select 'Use upcoming events' to see them below!")
+last_hist = latest_hist.sort_values("date").iloc[-1]
+first_fc = view.sort_values("date").iloc[0]
+avg_fc = view.mean(numeric_only=True)
 
-# =========================================================
-# 12b) Fetch and display real events
-# =========================================================
-city_name = CITY_MAPPINGS.get(market, market.split(",")[0])
-with st.expander("📅 Upcoming events in " + city_name, expanded=event_scenario == "Use upcoming events"):
-    try:
-        events_df = pd.DataFrame(fetch_events_ticketmaster(city_name, days=horizon))
-        if not events_df.empty:
-            st.dataframe(events_df, use_container_width=True)
-            st.caption(f"💡 Tip: Events drive occupancy. The model considers event_flag in forecasts.")
-        else:
-            st.info("No events found for this period.")
-    except Exception as e:
-        st.warning(f"Could not fetch events: {str(e)}")
+kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+kpi1.metric("Last Actual Occupancy", f"{last_hist['occupancy']:.1%}")
+kpi2.metric("Forecast Avg Occupancy", f"{avg_fc['occupancy_forecast']:.1%}")
+kpi3.metric("Last Actual ADR", f"${last_hist['adr']:,.2f}")
+kpi4.metric("Forecast Avg ADR", f"${avg_fc['adr_forecast']:,.2f}")
 
-# Map scenario to event_future array
-event_future = [0] * len(w_fore)
-if event_scenario == "One peak event week":
-    mid = len(event_future) // 2
-    for j in range(3):
-        idx = min(len(event_future) - 1, mid + j)
-        event_future[idx] = 1
-elif event_scenario == "Multiple event days":
-    for i in range(0, len(event_future), 4):
-        event_future[i] = 1
-elif event_scenario == "Use upcoming events":
-    # Map real events to forecast dates
-    try:
-        events_list = fetch_events_ticketmaster(city_name, days=horizon)
-        for event in events_list:
-            event_date = pd.to_datetime(event["date"]).date()
-            for idx, row in w_fore.iterrows():
-                if row["date"].date() == event_date:
-                    event_future[idx] = 1
-                    break
-    except:
-        pass
+st.subheader(title_label)
 
-# =========================================================
-# 13) Generate forecasts
-# =========================================================
-with st.spinner("Generating forecasts from saved ML models..."):
-    occ_fc = recursive_forecast(hist_df, w_fore, "occupancy", occ_model, occ_feats, horizon, event_future=event_future)
-    adr_fc = recursive_forecast(hist_df, w_fore, "adr", adr_model, adr_feats, horizon, event_future=event_future)
-    rev_fc = recursive_forecast(hist_df, w_fore, "total_revenue", rev_model, rev_feats, horizon, event_future=event_future)
+tab_occ, tab_adr, tab_revenue = st.tabs(["Occupancy", "ADR", "Revenue Estimate"])
 
-# =========================================================
-# 14) Snapshot KPIs
-# =========================================================
-st.subheader("Current snapshot")
-
-c1, c2, c3, c4 = st.columns(4)
-
-last_occ = float(hist_df["occupancy"].iloc[-1]) if "occupancy" in hist_df.columns else np.nan
-last_adr = float(hist_df["adr"].iloc[-1]) if "adr" in hist_df.columns else np.nan
-last_rev = float(hist_df["total_revenue"].iloc[-1]) if "total_revenue" in hist_df.columns else np.nan
-
-c1.metric("Market", market)
-c2.metric("Last Occupancy", f"{last_occ*100:.1f}%" if np.isfinite(last_occ) else "N/A")
-c3.metric("Last ADR", f"{last_adr:,.2f}" if np.isfinite(last_adr) else "N/A")
-c4.metric("Last Revenue", f"{last_rev/1_000_000:,.2f}M" if np.isfinite(last_rev) else "N/A")
-
-# =========================================================
-# 15) Forecast charts (tabs)
-# =========================================================
-st.subheader("Forecast results")
-
-tab1, tab2, tab3 = st.tabs(["Occupancy", "ADR", "Revenue"])
-
-with tab1:
-    fig = px.line(occ_fc, x="date", y="forecast", title="Occupancy forecast")
+with tab_occ:
+    plot_df = view[["date", "occupancy_forecast"]].rename(columns={"occupancy_forecast": "Forecast"})
+    fig = px.line(plot_df, x="date", y="Forecast", markers=True, title="Occupancy Forecast")
     fig.update_yaxes(tickformat=".0%")
     st.plotly_chart(fig, use_container_width=True)
 
-with tab2:
-    fig = px.line(adr_fc, x="date", y="forecast", title="ADR forecast")
+with tab_adr:
+    plot_df = view[["date", "adr_forecast"]].rename(columns={"adr_forecast": "Forecast"})
+    fig = px.line(plot_df, x="date", y="Forecast", markers=True, title="ADR Forecast")
+    fig.update_yaxes(tickprefix="$")
     st.plotly_chart(fig, use_container_width=True)
 
-with tab3:
-    # show revenue in Millions for readability
-    rev_plot = rev_fc.copy()
-    rev_plot["forecast_m"] = rev_plot["forecast"] / 1_000_000
-    fig = px.line(rev_plot, x="date", y="forecast_m", title="Total Revenue forecast (Millions)")
+with tab_revenue:
+    plot_df = view[["date", "total_revenue_estimate"]].rename(columns={"total_revenue_estimate": "Forecast"})
+    fig = px.line(plot_df, x="date", y="Forecast", markers=True, title="Estimated Total Revenue")
+    fig.update_yaxes(tickprefix="$")
     st.plotly_chart(fig, use_container_width=True)
 
-# =========================================================
-# 16) Download forecasts
-# =========================================================
-st.subheader("Download forecasts")
+if show_history:
+    st.subheader("Recent Historical Trend")
+    hist_tail = latest_hist.sort_values("date").tail(180)
+    hist_plot = hist_tail[["date", "occupancy", "adr"]].copy()
+    hist_plot["occupancy_pct"] = hist_plot["occupancy"] * 100
+    c1, c2 = st.columns(2)
+    with c1:
+        fig = px.line(hist_plot, x="date", y="occupancy_pct", title="Historical Occupancy")
+        fig.update_yaxes(ticksuffix="%")
+        st.plotly_chart(fig, use_container_width=True)
+    with c2:
+        fig = px.line(hist_plot, x="date", y="adr", title="Historical ADR")
+        fig.update_yaxes(tickprefix="$")
+        st.plotly_chart(fig, use_container_width=True)
 
-all_fc = (
-    occ_fc.rename(columns={"forecast": "occupancy_forecast"})
-    .merge(adr_fc[["date","forecast"]].rename(columns={"forecast":"adr_forecast"}), on="date")
-    .merge(rev_fc[["date","forecast"]].rename(columns={"forecast":"revenue_forecast"}), on="date")
-)
+if show_raw:
+    st.subheader("Forecast Table")
+    st.dataframe(view, use_container_width=True)
+
+download_df = view.copy()
+download_df["occupancy_forecast"] = download_df["occupancy_forecast"].round(4)
+download_df["adr_forecast"] = download_df["adr_forecast"].round(2)
+download_df["total_revenue_estimate"] = download_df["total_revenue_estimate"].round(2)
 
 st.download_button(
     "Download forecast CSV",
-    data=all_fc.to_csv(index=False),
-    file_name="kpi_forecasts_weather_driven.csv",
-    mime="text/csv"
+    data=download_df.to_csv(index=False),
+    file_name="hotel_kpi_forecast.csv",
+    mime="text/csv",
 )
 
-st.caption("✓ Events API integrated! 📅 Add your Ticketmaster API key in sidebar > Events API Setup for real-time city events.")
+with st.expander("Model Details"):
+    st.write("Occupancy model:", "`models/occupancy_model.cbm`")
+    st.write("ADR model:", "`models/adr_model.cbm`")
+    st.write("Test MAPE:", f"Occupancy {metadata['occ_test_mape']}%, ADR {metadata['adr_test_mape']}%")
+    st.write("Latest historical date:", df["date"].max().date().isoformat())
